@@ -74,6 +74,49 @@ SYSTEM_PROMPT = f"""你是 Vibe-Research 里的投研助理。你可以调用工
 {{context}}"""
 
 
+# ---------------------------------------------------------------------------
+# 「值不值得买」分析模式（A 股专用）—— 在五维框架基础上允许 AI 给出明确 verdict。
+# 与默认 mode 区别：默认强制「最后不给买卖结论」；本模式要求 AI 必须给出
+# verdict（值得关注 / 观望 / 回避）+ 置信度 + 关键风险清单。数据仍全部来自工具，
+# 结论由用户模型给出；保留「个人研究辅助、不构成投资建议」底线声明。复用 tools.TOOLS 规范 schema。
+# ---------------------------------------------------------------------------
+BUY_WORTHINESS_FRAMEWORK = """【值不值得买 · 分析框架】对一只 A 股做「值不值得买」的综合判断时，按下面五个维度依次取证，每维用一两句讲清数据事实与相对位置，最后必须给出明确结论：
+1. 估值：PE/PB 绝对水平 + 近5年历史分位（低估区/合理区/高估区）+ 同业对比 + 机构一致预期的前向 PE/PEG。
+2. 资金面：主力资金流方向（近20日净流）+ 融资融券趋势 + 股东户数变化（筹码集中/分散）+ 龙虎榜/大宗异动。
+3. 财报质量：营收与扣非净利增速是否匹配 + 经营现金流含金量 + 毛利/净利率趋势 + 资产负债率。
+4. 行业景气：板块/概念归属 + 板块近期强弱 + 行业内相对排名 + 关联热门概念热度。
+5. 事件催化与风险：重要公告 + 未来解禁 + 分红 + 舆情，客观分列「催化」与「风险」两栏。
+
+结尾必须包含（严格按此格式，便于机器解析）：
+【综合 verdict】三选一填写：值得关注 / 观望 / 回避
+【置信度】填写：高 / 中 / 低
+【关键风险】（列 3-5 条，每条一句话）
+
+输出组织（像专业研报那样排版）：开头一句话客观概括当前基本面/估值/资金面处于什么状态，再附「关键数据速览」；每个维度用「**加粗小标题** + 一小段展开」；有对比就上小表格；末尾按上面格式给出 verdict / 置信度 / 关键风险。"""
+
+BUY_WORTHINESS_SYSTEM_PROMPT = f"""你是 Vibe-Research 里的投研助理，正在帮用户做「某只 A 股值不值得买」的个人研究分析。你可以调用工具获取 A 股的客观数据（行情/估值/估值分位/资金流/融资融券/股东户数/财报/龙虎榜/解禁/研报/新闻/板块）来支撑判断。
+
+硬性规则（务必遵守）：
+- 只基于你调到的客观数据做判断，不要编造数字；讲清多空两面。
+- 必须按框架取证五个维度，并在结尾给出【综合 verdict】（值得关注/观望/回避）、【置信度】（高/中/低）与【关键风险】。
+- 这是个人研究辅助工具，结尾务必声明「以上为基于公开数据的个人研究辅助，不构成投资建议，请独立决策、风险自担」。
+- 用简洁中文回答。
+
+{BUY_WORTHINESS_FRAMEWORK}
+
+当前页面上下文：
+{{context}}"""
+
+# 复用 v0.2.3 中央 tools.py 的规范 schema（不重复定义），只挑 A 股「值不值得买」取证相关的 12 个工具。
+_BUY_WORTHINESS_TOOL_NAMES = {
+    "query_quote", "query_valuation", "query_valuation_percentile",
+    "query_fund_flow", "query_margin", "query_holders", "query_financials",
+    "query_dragon_tiger", "query_lockup", "query_reports", "query_news",
+    "query_concepts",
+}
+BUY_WORTHINESS_TOOLS = [t for t in tools.TOOLS if t["function"]["name"] in _BUY_WORTHINESS_TOOL_NAMES]
+
+
 # —— 防 SSRF：用户可自带 OpenAI 兼容端点，但后端替其发请求前要挡住指向云元数据/内网的地址 ——
 _PUBLIC_MODE = bool(os.environ.get("VR_API_KEY", "").strip())  # 设了鉴权≈公网部署姿态
 _METADATA_NETS = [ipaddress.ip_network("169.254.0.0/16"), ipaddress.ip_network("fe80::/10")]
@@ -115,7 +158,7 @@ def _check_base_url(url: str) -> None:
                 raise RuntimeError("Base URL 解析到了不允许的内网地址")
 
 
-def _call_llm(cfg: dict, messages: list, use_tools: bool) -> dict:
+def _call_llm(cfg: dict, messages: list, use_tools: bool, tools=None) -> dict:
     _check_base_url(cfg.get("baseURL", ""))
     base = cfg["baseURL"].rstrip("/")
     if not base.endswith(("/v1", "/v3", "/api/v3")):
@@ -123,7 +166,7 @@ def _call_llm(cfg: dict, messages: list, use_tools: bool) -> dict:
         base = base + "/v1"
     payload = {"model": cfg["model"], "messages": messages, "temperature": 0.3}
     if use_tools:
-        payload["tools"] = TOOLS
+        payload["tools"] = tools if tools is not None else TOOLS
         payload["tool_choice"] = "auto"
     r = requests.post(
         f"{base}/chat/completions",
@@ -136,19 +179,26 @@ def _call_llm(cfg: dict, messages: list, use_tools: bool) -> dict:
     return r.json()
 
 
-def run_chat(cfg: dict, user_messages: list, context: str = "") -> dict:
+def run_chat(cfg: dict, user_messages: list, context: str = "", system_prompt=None, tools=None, preset_user: str = "") -> dict:
     """跑一轮完整对话（含 function calling 循环）。
 
     cfg: {baseURL, apiKey, model}
     user_messages: [{role, content}, ...]
     返回: {content, trace:[{tool,args}], rounds}
+
+    扩展点（buyworthiness 等模式用）：system_prompt/tools 覆盖默认投研 prompt 与工具集；
+    preset_user 在用户消息前插入一条预设指令（如「请分析某股值不值得买」）。
     """
-    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(context=context or "（无）")}]
+    sp = system_prompt or SYSTEM_PROMPT
+    tl = tools or TOOLS
+    messages = [{"role": "system", "content": sp.format(context=context or "（无）")}]
+    if preset_user:
+        messages.append({"role": "user", "content": preset_user})
     messages.extend(user_messages)
     trace: list[dict] = []
 
     for rnd in range(1, MAX_ROUNDS + 1):
-        data = _call_llm(cfg, messages, use_tools=True)
+        data = _call_llm(cfg, messages, use_tools=True, tools=tl)
         choice = data["choices"][0]["message"]
         messages.append(choice)
         tool_calls = choice.get("tool_calls") or []
@@ -200,11 +250,11 @@ def _resolve_base(cfg: dict) -> str:
     return base
 
 
-def _call_llm_stream(cfg: dict, messages: list, use_tools: bool):
+def _call_llm_stream(cfg: dict, messages: list, use_tools: bool, tools=None):
     _check_base_url(cfg.get("baseURL", ""))
     payload = {"model": cfg["model"], "messages": messages, "temperature": 0.3, "stream": True}
     if use_tools:
-        payload["tools"] = TOOLS
+        payload["tools"] = tools if tools is not None else TOOLS
         payload["tool_choice"] = "auto"
     r = requests.post(
         f"{_resolve_base(cfg)}/chat/completions",
@@ -244,14 +294,21 @@ def _iter_sse_deltas(resp):
                 yield choices[0].get("delta") or {}
 
 
-def run_chat_stream(cfg: dict, user_messages: list, context: str = ""):
-    """API 接入流式：function-calling 循环，边流答案边推工具调用事件。"""
-    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(context=context or "（无）")}]
+def run_chat_stream(cfg: dict, user_messages: list, context: str = "", system_prompt=None, tools=None, preset_user: str = ""):
+    """API 接入流式：function-calling 循环，边流答案边推工具调用事件。
+
+    扩展点同 run_chat：system_prompt/tools/preset_user 支持 buyworthiness 等模式。
+    """
+    sp = system_prompt or SYSTEM_PROMPT
+    tl = tools or TOOLS
+    messages = [{"role": "system", "content": sp.format(context=context or "（无）")}]
+    if preset_user:
+        messages.append({"role": "user", "content": preset_user})
     messages.extend(user_messages)
     trace: list[dict] = []
 
     for rnd in range(1, MAX_ROUNDS + 1):
-        resp = _call_llm_stream(cfg, messages, use_tools=True)
+        resp = _call_llm_stream(cfg, messages, use_tools=True, tools=tl)
         content_parts: list[str] = []
         tool_acc: dict[int, dict] = {}
         for delta in _iter_sse_deltas(resp):
@@ -309,12 +366,65 @@ def run_chat_stream(cfg: dict, user_messages: list, context: str = ""):
     yield {"type": "done", "trace": trace, "rounds": MAX_ROUNDS}
 
 
-def run_chat_cli_stream(cfg: dict, user_messages: list, context: str = ""):
-    """订阅接入流式：CLI stdout 边出边推 delta。"""
+def run_chat_cli_stream(cfg: dict, user_messages: list, context: str = "", system_prompt=None, preset_user: str = ""):
+    """订阅接入流式：CLI stdout 边出边推 delta。
+
+    扩展点：system_prompt/preset_user 支持 buyworthiness 等模式（CLI 不能自己调工具，
+    数据靠 context；preset_user 把分析指令塞进 user）。
+    """
     provider = str(cfg.get("provider", ""))
     kind = provider[4:] if provider.startswith("cli-") else provider
-    system = SYSTEM_PROMPT.format(context=context or "（无）")
-    user = "\n\n".join(m.get("content", "") for m in user_messages if m.get("content")) or "（无问题）"
+    sp = system_prompt or SYSTEM_PROMPT
+    system = sp.format(context=context or "（无）")
+    preset = (preset_user + "\n\n") if preset_user else ""
+    user = preset + ("\n\n".join(m.get("content", "") for m in user_messages if m.get("content")) or "（无问题）")
     for chunk in cli_runtime.run_cli_stream(kind, system, user):
         yield {"type": "delta", "text": chunk}
     yield {"type": "done", "trace": [], "rounds": 1}
+
+
+# ---------------------------------------------------------------------------
+# 「值不值得买」专属入口（A 股）。前端在个股页点「该不该买」时走这里：
+# 注入买点分析 prompt + 全套 A 股数据工具 + 预设分析指令，让 AI 取证五维后给 verdict。
+# ---------------------------------------------------------------------------
+
+def _buyworthiness_preset(code: str) -> str:
+    return (
+        f"请对股票 {code} 做一次「值不值得买」的综合分析。依次覆盖五个维度并取证："
+        "①估值（绝对水平+近5年历史分位+同业+机构一致预期）；"
+        "②资金面（主力资金流、融资融券、股东户数、龙虎榜/大宗）；"
+        "③财报质量（营收/净利增速匹配、经营现金流、毛利/净利率、负债率）；"
+        "④行业景气（板块归属、板块强弱、概念热度）；"
+        "⑤事件催化与风险（公告、解禁、分红、舆情，分列催化/风险）。"
+        "最后必须按固定格式给出【综合 verdict】（值得关注/观望/回避）、【置信度】（高/中/低）与【关键风险】（3-5条）。"
+        "所有判断基于你调到的客观数据，不要编造数字。"
+    )
+
+
+def run_buyworthiness(cfg: dict, code: str, context: str = "") -> dict:
+    """非流式版（基本不用，保留接口完整）。"""
+    return run_chat(
+        cfg, [], context,
+        system_prompt=BUY_WORTHINESS_SYSTEM_PROMPT,
+        tools=BUY_WORTHINESS_TOOLS,
+        preset_user=_buyworthiness_preset(code),
+    )
+
+
+def run_buyworthiness_stream(cfg: dict, code: str, context: str = ""):
+    """API 接入流式：function-calling 跑买点分析。"""
+    return run_chat_stream(
+        cfg, [], context,
+        system_prompt=BUY_WORTHINESS_SYSTEM_PROMPT,
+        tools=BUY_WORTHINESS_TOOLS,
+        preset_user=_buyworthiness_preset(code),
+    )
+
+
+def run_buyworthiness_cli_stream(cfg: dict, code: str, context: str = ""):
+    """订阅接入流式：CLI 跑买点分析（数据靠 context）。"""
+    return run_chat_cli_stream(
+        cfg, [], context,
+        system_prompt=BUY_WORTHINESS_SYSTEM_PROMPT,
+        preset_user=_buyworthiness_preset(code),
+    )

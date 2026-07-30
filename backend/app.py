@@ -86,6 +86,8 @@ class ChatReq(BaseModel):
     messages: list[dict]
     context: str = ""
     llm: LLMConfig
+    mode: str = ""      # 空 = 默认投研对话；"buyworthiness" = 「值不值得买」分析（A 股）
+    code: str = ""      # mode=buyworthiness 时的 6 位 A 股代码
 
 
 @app.post("/api/chat")
@@ -96,7 +98,8 @@ def chat(req: ChatReq):
     - 订阅接入（provider=cli-*）：调本机已登录的 CLI，stdout 边出边流（数据靠 context）。
     配置错误（缺 key / 未装 CLI）走 HTTP 400；运行时错误走流内 error 事件。用户配置随请求传入，后端不持久化。
     """
-    if not req.messages:
+    # buyworthiness 模式由后端预设分析指令驱动，前端刻意发空 messages，故放行空消息。
+    if not req.messages and req.mode != "buyworthiness":
         raise HTTPException(400, "messages 不能为空")
     if not req.llm.model:
         raise HTTPException(400, "缺少模型配置，请先在「接入 AI」里选择")
@@ -110,6 +113,13 @@ def chat(req: ChatReq):
         raise HTTPException(400, "缺少 Base URL 或 API Key，请先在「接入 AI」里填写")
 
     cfg = req.llm.model_dump()
+
+    # 「值不值得买」分析（A 股）：复用 NDJSON 流，走专属 prompt + 工具集 + 预设指令。
+    if req.mode == "buyworthiness":
+        if not (req.code and req.code.isdigit() and len(req.code) == 6):
+            raise HTTPException(400, "「值不值得买」分析需要 6 位 A 股代码")
+        events = (chat_layer.run_buyworthiness_cli_stream if is_cli else chat_layer.run_buyworthiness_stream)(cfg, req.code, req.context)
+        return _ndjson(lambda: events)
 
     def gen():
         try:

@@ -58,16 +58,29 @@ export interface ChatHandlers {
 // 流式调后端 /api/chat（NDJSON：每行一个事件 {type: tool|delta|done|error}）。
 // 边流边回调 onDelta/onTool；返回累积的最终 {content, trace, rounds}。
 // signal：调用方可传 AbortController.signal，用户关面板/换问题时中止请求（省订阅/API 额度）。
-export async function chatStream(messages: ChatMsg[], context: string, handlers: ChatHandlers = {}, signal?: AbortSignal): Promise<ChatResult> {
+// opts.mode / opts.code：走专属分析模式（如 "buyworthiness" 值不值得买，配 A 股代码）。
+export async function chatStream(
+  messages: ChatMsg[],
+  context: string,
+  handlers: ChatHandlers = {},
+  signal?: AbortSignal,
+  opts?: { mode?: string; code?: string },
+): Promise<ChatResult> {
   const llm = loadLlm();
   if (!llm) throw new ApiError("尚未接入 AI，请先在「接入 AI」里配置", 400);
+
+  const body: Record<string, unknown> = { messages, context, llm };
+  if (opts?.mode) {
+    body.mode = opts.mode;
+    if (opts.code) body.code = opts.code;
+  }
 
   let resp: Response;
   try {
     resp = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ messages, context, llm }),
+      body: JSON.stringify(body),
       signal,
     });
   } catch (e) {

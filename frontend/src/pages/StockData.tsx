@@ -198,13 +198,22 @@ export function StockData() {
         title="个股数据"
         subtitle="行情 · 估值 · 研报 · 新闻 —— 客观数据配齐，判断交给你的 AI"
         actions={(val || gstock) && (
-          <AskAiButton
-            context={gstock ? gAiContext : aiContext}
-            label="让 AI 读这些数据"
-            suggestions={gstock
-              ? ["这家公司基本面怎么样", "盈利能力如何", "有什么风险"]
-              : ["这个估值贵不贵", "机构一致预期怎么看", "近期研报的分歧点", "有什么风险"]}
-          />
+          <div className="flex items-center gap-2">
+            {val && (
+              <AskAiButton
+                context={aiContext}
+                mode="buyworthiness"
+                code={val.code}
+              />
+            )}
+            <AskAiButton
+              context={gstock ? gAiContext : aiContext}
+              label="让 AI 读这些数据"
+              suggestions={gstock
+                ? ["这家公司基本面怎么样", "盈利能力如何", "有什么风险"]
+                : ["这个估值贵不贵", "机构一致预期怎么看", "近期研报的分歧点", "有什么风险"]}
+            />
+          </div>
         )}
       />
 
